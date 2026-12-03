@@ -39,6 +39,14 @@
     #f-q { flex: 1; min-width: 180px; }
     #g-key { flex: 1; min-width: 220px; }
     .ok { color: #2e7d32; }
+    .chat-sources { display: grid; gap: 4px; max-height: 220px; overflow: auto; margin-top: 6px; font-size: .88rem; }
+    .chat-sources label { display: flex; gap: 6px; align-items: baseline; }
+    .chat-log { display: grid; gap: 8px; max-height: 520px; overflow: auto; margin-bottom: 10px; }
+    .bubble { white-space: pre-wrap; border-radius: 10px; padding: 10px 12px; font-size: .9rem; max-width: 90%; }
+    .bubble.me { background: #e8eff7; justify-self: end; }
+    .bubble.ai { background: var(--bg); border: 1px solid var(--border); justify-self: start; }
+    .bubble .who { display: block; font-size: .75rem; color: var(--muted); margin-bottom: 4px; }
+    #chat-image-box img { max-width: 100%; border-radius: 10px; border: 1px solid var(--border); margin-top: 8px; }
 </style>
 </head>
 <body>
@@ -71,6 +79,7 @@
         <div class="tabs">
             <button class="tab active" data-tab="input">지식 창고 <span id="n-input"></span></button>
             <button class="tab" data-tab="output">결과물 <span id="n-output"></span></button>
+            <button class="tab" data-tab="chat">조교와 대화</button>
         </div>
 
         <section id="panel-input" class="panel active">
@@ -100,6 +109,33 @@
                 </div>
             </details>
             <div id="output-list"></div>
+        </section>
+
+        <section id="panel-chat" class="panel">
+            <details class="card" open>
+                <summary>대화 근거 자료 <span id="chat-src-count" class="msg"></span></summary>
+                <p class="msg">조교는 여기서 고른 자료만 근거로 답합니다. 대화 중에 바꾸면 다음 질문부터 바뀐 자료로 답합니다.</p>
+                <div class="filters">
+                    <input id="chat-src-q" placeholder="자료 찾기 (제목·id)">
+                    <button id="chat-src-all">보이는 것 모두 선택</button>
+                    <button id="chat-src-none">선택 해제</button>
+                </div>
+                <div id="chat-sources" class="chat-sources"></div>
+            </details>
+            <div class="card">
+                <div id="chat-log" class="chat-log"><p class="msg">근거 자료를 고르고 질문해 보세요. 조교는 앞의 대화를 기억합니다.</p></div>
+                <div class="form">
+                    <textarea id="chat-input" placeholder="질문을 입력하세요 (Ctrl+Enter로 보내기)" style="min-height:80px"></textarea>
+                    <div>
+                        <button id="chat-send" class="primary">보내기</button>
+                        <button id="chat-new">새 대화</button>
+                        <button id="chat-save">Output에 저장</button>
+                        <button id="chat-image">이 대화로 이미지 자동 생성</button>
+                        <span id="chat-msg" class="msg"></span>
+                    </div>
+                </div>
+                <div id="chat-image-box"></div>
+            </div>
         </section>
     </div>
 </main>
@@ -233,8 +269,7 @@ $('logout').onclick = () => signOut(auth);
 
 document.querySelectorAll('.tab').forEach((b) => b.onclick = () => {
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t === b));
-    $('panel-input').classList.toggle('active', b.dataset.tab === 'input');
-    $('panel-output').classList.toggle('active', b.dataset.tab === 'output');
+    ['input', 'output', 'chat'].forEach((t) => $(`panel-${t}`).classList.toggle('active', b.dataset.tab === t));
 });
 
 // ---- 지식 창고 (읽기 전용: /ingest 가 scripts/upload.mjs 로 올린다) ----
@@ -246,6 +281,7 @@ async function loadInput() {
     fillOptions('f-format', 'format');
     fillOptions('f-category', 'category');
     renderInput();
+    renderChatSources();
 }
 function fillOptions(selId, tagKey) {
     const sel = $(selId);
@@ -323,25 +359,34 @@ function docLine(d) {
     const t = d.tags || {};
     return `- ${d.id} | ${d.title || d.source_file || ''} | ${t.format || ''} | ${t.category || ''} | 핵심: ${t.key_message || ''}`;
 }
-async function geminiGenerate(system, prompt) {
+// Gemini 호출 공통. 키는 요청 머리글로만 보낸다.
+async function geminiCall(model, body) {
     const key = getGeminiKey();
     if (!key) throw new Error('맨 위 "Gemini API 설정"에서 키를 먼저 저장해 주세요.');
     let r;
     try {
-        r = await fetch(`${GEMINI_API}/models/${encodeURIComponent(GEMINI_MODELS.assistant)}:generateContent`, {
+        r = await fetch(`${GEMINI_API}/models/${encodeURIComponent(model)}:generateContent`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-            body: JSON.stringify({
-                systemInstruction: { parts: [{ text: system }] },
-                contents: [{ role: 'user', parts: [{ text: prompt }] }],
-                generationConfig: { temperature: 0.3 }
-            })
+            body: JSON.stringify(body)
         });
     } catch { throw new Error('Gemini 서버에 닿지 못했습니다. 인터넷 연결을 확인해 주세요.'); }
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(`조교 조언을 받지 못했습니다 (${r.status}). ${data.error?.message || ''}`);
-    const text = (data.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('').trim();
-    if (!text) throw new Error(`조교가 빈 답을 보냈습니다. 잠시 뒤 다시 눌러 주세요.${data.promptFeedback?.blockReason ? ` (차단 사유: ${data.promptFeedback.blockReason})` : ''}`);
+    if (!r.ok) throw new Error(`Gemini 응답을 받지 못했습니다 (${r.status}). ${data.error?.message || ''}`);
+    const parts = data.candidates?.[0]?.content?.parts || [];
+    if (!parts.length) throw new Error(`빈 답이 왔습니다. 잠시 뒤 다시 시도해 주세요.${data.promptFeedback?.blockReason ? ` (차단 사유: ${data.promptFeedback.blockReason})` : ''}`);
+    return parts;
+}
+// prompt 는 글 한 덩어리 또는 대화 기록([{role:'user'|'model', parts:[{text}]}]).
+async function geminiGenerate(system, prompt) {
+    const contents = Array.isArray(prompt) ? prompt : [{ role: 'user', parts: [{ text: prompt }] }];
+    const parts = await geminiCall(GEMINI_MODELS.assistant, {
+        systemInstruction: { parts: [{ text: system }] },
+        contents,
+        generationConfig: { temperature: 0.3 }
+    });
+    const text = parts.map((p) => p.text || '').join('').trim();
+    if (!text) throw new Error('조교가 빈 답을 보냈습니다. 잠시 뒤 다시 시도해 주세요.');
     return text;
 }
 async function askAssistant(btn, box, { title, sourceIds, prompt }) {
@@ -390,6 +435,163 @@ $('ai-all').onclick = () => {
     });
 };
 
+// ---- 조교와 대화 탭 ----
+// 대화 기록은 이 페이지가 열려 있는 동안만 기억한다 (새로 고치면 사라진다). 남기려면 [Output에 저장].
+const chatSel = new Set();       // 지금 고른 근거 자료 id
+const chatUsed = new Set();      // 이 대화에서 한 번이라도 근거로 쓴 자료 id
+let chatHistory = [];            // [{role:'user'|'model', parts:[{text}]}]
+let chatSavedLen = 0, chatBusy = false, chatImagePrompt = '';
+
+function renderChatSources() {
+    const ids = new Set(inputDocs.map((d) => d.id));
+    [...chatSel].forEach((id) => { if (!ids.has(id)) chatSel.delete(id); });
+    const q = $('chat-src-q').value.trim().toLowerCase();
+    const box = $('chat-sources');
+    box.replaceChildren();
+    inputDocs.filter((d) => !q || `${d.id} ${d.title || ''} ${d.source_file || ''}`.toLowerCase().includes(q)).forEach((d) => {
+        const cb = el('input');
+        cb.type = 'checkbox';
+        cb.checked = chatSel.has(d.id);
+        cb.dataset.id = d.id;
+        cb.onchange = () => { cb.checked ? chatSel.add(d.id) : chatSel.delete(d.id); chatCount(); };
+        box.appendChild(el('label', {}, [cb, el('span', { text: `${d.id} · ${d.title || d.source_file || ''} (${d.tags?.format || ''})` })]));
+    });
+    if (!inputDocs.length) box.appendChild(el('p', { text: '지식 창고에 자료가 없습니다.', cls: 'msg' }));
+    chatCount();
+}
+function chatCount() { $('chat-src-count').textContent = `(${chatSel.size}편 선택)`; }
+$('chat-src-q').oninput = renderChatSources;
+$('chat-src-all').onclick = () => { $('chat-sources').querySelectorAll('input[type=checkbox]').forEach((cb) => chatSel.add(cb.dataset.id)); renderChatSources(); };
+$('chat-src-none').onclick = () => { chatSel.clear(); renderChatSources(); };
+
+function chatSystem() {
+    const docs = inputDocs.filter((d) => chatSel.has(d.id));
+    const per = Math.max(2000, Math.floor(80000 / docs.length));
+    return `${ASSISTANT_SYSTEM}
+
+대화 규칙:
+- 아래 [대화 근거 자료]만 근거로 답합니다. 질문이 자료 밖의 내용이면 자료에 없다고 밝히고 "확인 필요"라고 씁니다.
+- 앞의 대화를 이어서 답합니다. 앞에서 근거로 쓴 자료가 지금 목록에 없으면, 그 내용은 다시 단정하지 말고 "확인 필요"로 둡니다.
+
+[대화 근거 자료]
+${docs.map((d) => docForAssistant(d, per)).join('\n\n---\n\n')}`;
+}
+function chatBubble(role, text) {
+    const log = $('chat-log');
+    if (!chatHistory.length && log.querySelector('p.msg')) log.replaceChildren();
+    const b = el('div', { cls: `bubble ${role === 'user' ? 'me' : 'ai'}` }, [
+        el('span', { text: role === 'user' ? '교수님' : `조교 (${GEMINI_MODELS.assistant})`, cls: 'who' }),
+        el('span', { text })
+    ]);
+    log.appendChild(b);
+    log.scrollTop = log.scrollHeight;
+    return b;
+}
+function chatNote(text, cls = 'msg') { $('chat-msg').textContent = text; $('chat-msg').className = cls; }
+
+async function chatSend() {
+    if (chatBusy) return;
+    const text = $('chat-input').value.trim();
+    if (!text) return;
+    if (!chatSel.size) return chatNote('위의 "대화 근거 자료"에서 자료를 하나 이상 골라 주세요.', 'err');
+    chatBusy = true; $('chat-send').disabled = true; chatNote('');
+    const userBubble = chatBubble('user', text);
+    chatHistory.push({ role: 'user', parts: [{ text }] });
+    $('chat-input').value = '';
+    const wait = chatBubble('model', '답을 쓰는 중입니다…');
+    try {
+        const answer = await geminiGenerate(chatSystem(), chatHistory);
+        chatHistory.push({ role: 'model', parts: [{ text: answer }] });
+        chatSel.forEach((id) => chatUsed.add(id));
+        wait.lastChild.textContent = answer;
+        $('chat-log').scrollTop = $('chat-log').scrollHeight;
+    } catch (e) {
+        chatHistory.pop();
+        userBubble.remove(); wait.remove();
+        $('chat-input').value = text;
+        chatNote(e.message, 'err');
+    } finally { chatBusy = false; $('chat-send').disabled = false; }
+}
+$('chat-send').onclick = chatSend;
+$('chat-input').onkeydown = (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); chatSend(); } };
+
+$('chat-new').onclick = () => {
+    if (chatBusy) return;
+    if (chatHistory.length > chatSavedLen && !confirm('지금 대화를 지우고 새로 시작할까요? 저장하지 않은 내용은 사라집니다.')) return;
+    chatHistory = []; chatUsed.clear(); chatSavedLen = 0; chatImagePrompt = '';
+    $('chat-log').replaceChildren(el('p', { text: '새 대화입니다. 근거 자료를 확인하고 질문해 보세요.', cls: 'msg' }));
+    $('chat-image-box').replaceChildren();
+    chatNote('');
+};
+
+$('chat-save').onclick = async () => {
+    if (!chatHistory.length) return chatNote('저장할 대화가 없습니다.', 'err');
+    if (chatHistory.length === chatSavedLen) return chatNote('이 대화는 이미 저장했습니다.');
+    const firstQ = chatHistory[0].parts[0].text.replace(/\s+/g, ' ');
+    const body = [
+        `근거 자료: ${[...chatUsed].join(', ') || '없음'}`,
+        `모델: ${GEMINI_MODELS.assistant} · 조교의 답은 초안입니다. 사실은 교수님이 확인해 주세요.`,
+        '',
+        ...chatHistory.map((m) => `${m.role === 'user' ? '교수님' : '조교'}: ${m.parts[0].text}`).join('\n\n').split('\n'),
+        ...(chatImagePrompt ? ['', `[이미지 생성에 쓴 지시문 (${GEMINI_MODELS.image})]`, chatImagePrompt] : [])
+    ].join('\n');
+    $('chat-save').disabled = true;
+    try {
+        await addDoc(collection(db, 'knowledge_output'), {
+            title: `조교 대화: ${firstQ.length > 40 ? `${firstQ.slice(0, 40)}…` : firstQ}`,
+            type: '조교 대화', body, sourceIds: [...chatUsed],
+            meta: { model: GEMINI_MODELS.assistant },
+            createdAt: serverTimestamp(), updatedAt: serverTimestamp()
+        });
+        chatSavedLen = chatHistory.length;
+        chatNote('결과물 탭에 저장했습니다.', 'ok');
+        loadOutput();
+    } catch (e) { chatNote(`저장하지 못했습니다: ${e.message}`, 'err'); }
+    finally { $('chat-save').disabled = false; }
+};
+
+$('chat-image').onclick = async () => {
+    if (chatBusy) return;
+    if (!chatHistory.some((m) => m.role === 'model')) return chatNote('먼저 조교와 대화를 나눈 뒤 눌러 주세요.', 'err');
+    if (!chatSel.size) return chatNote('위의 "대화 근거 자료"에서 자료를 하나 이상 골라 주세요.', 'err');
+    chatBusy = true; $('chat-image').disabled = true;
+    const box = $('chat-image-box');
+    box.replaceChildren(el('p', { text: '1/2 대화를 바탕으로 그림 지시문을 만드는 중입니다…', cls: 'msg' }));
+    try {
+        // 1) 조교 모델이 대화를 그림 지시문으로 바꾼다 (대화 기록에는 넣지 않는다)
+        const ask = [
+            '지금까지의 대화 내용을 수업 자료에 쓸 설명용 이미지 한 장으로 만들려고 합니다.',
+            '이미지 생성 모델에 줄 지시문만 5~8문장으로 써 주세요. 다른 말은 쓰지 마세요.',
+            '조건: 대화와 근거 자료에 나온 개념만 표현합니다. 깔끔한 교육용 도식이나 일러스트로 합니다.',
+            '실존 인물, 학생 얼굴, 로고, 저작권이 있는 캐릭터는 넣지 않습니다. 수치·통계·인용문은 넣지 않습니다. 글자는 꼭 필요한 짧은 한국어 낱말만 씁니다.'
+        ].join('\n');
+        chatImagePrompt = await geminiGenerate(chatSystem(), [...chatHistory, { role: 'user', parts: [{ text: ask }] }]);
+        box.replaceChildren(el('p', { text: `2/2 이미지를 만드는 중입니다… (${GEMINI_MODELS.image})`, cls: 'msg' }));
+        // 2) 이미지 모델이 그림을 만든다
+        const parts = await geminiCall(GEMINI_MODELS.image, {
+            contents: [{ role: 'user', parts: [{ text: chatImagePrompt }] }],
+            generationConfig: { responseModalities: ['TEXT', 'IMAGE'] }
+        });
+        const img = parts.map((p) => p.inlineData || p.inline_data).find((x) => x?.data && /^image\//.test(x.mimeType || x.mime_type || ''));
+        if (!img) throw new Error(`이미지가 오지 않았습니다. ${parts.map((p) => p.text || '').join(' ').slice(0, 200)}`);
+        const mime = img.mimeType || img.mime_type;
+        const src = `data:${mime};base64,${img.data}`;
+        const pic = el('img');
+        pic.src = src;
+        pic.alt = '대화를 바탕으로 AI가 만든 이미지';
+        const dl = el('a', { text: '이미지 내려받기' });
+        dl.href = src;
+        dl.download = `조교-이미지-${new Date().toISOString().slice(0, 10)}.${mime.split('/')[1] || 'png'}`;
+        const prompt = el('details', {}, [el('summary', { text: '그림 지시문 보기' }), el('div', { text: chatImagePrompt, cls: 'body' })]);
+        prompt.querySelector('.body').style.display = 'block';
+        box.replaceChildren(
+            el('p', { text: 'AI가 만든 이미지입니다. 그림 속 내용과 글자가 맞는지 확인한 뒤 쓰세요. 이미지는 저장되지 않으니 필요하면 내려받으세요.', cls: 'msg' }),
+            pic, el('p', {}, [dl]), prompt);
+    } catch (e) {
+        box.replaceChildren(el('p', { text: e.message, cls: 'err' }));
+    } finally { chatBusy = false; $('chat-image').disabled = false; }
+};
+
 // ---- 결과물 (초고는 /draft 가 자동 저장한다. 여기서 복사·삭제·직접 추가·사이트에 게시) ----
 // 아직 손질이 끝나지 않은 초고에 남는 표시. 이런 표시가 있으면 사이트에 게시하지 않는다
 const UNFINISHED = /\[(출처 확인 필요|참고문헌 추가 필요|교수님 확인|확인 필요|실제 자료로 채워|이 부분은 자료에 없음|활동 아이디어|내 경험을 여기에)/;
@@ -403,7 +605,7 @@ async function publishButton(id, d, published) {
                 await deleteDoc(doc(db, 'public_posts', id));
             } else {
                 if (d.type === '사용 기록') { alert('사용 기록은 사이트에 게시하지 않습니다.'); return; }
-                if (d.type === '조교 조언') { alert('조교 조언은 교수님께 드리는 메모라 사이트에 게시하지 않습니다.'); return; }
+                if (d.type === '조교 조언' || d.type === '조교 대화') { alert(`${d.type}은(는) 교수님께 드리는 메모라 사이트에 게시하지 않습니다.`); return; }
                 const mark = (d.body || '').match(UNFINISHED);
                 if (mark) { alert(`아직 손질이 끝나지 않은 표시가 있어 게시하지 않습니다: "${mark[0]}…"\n초고를 고친 뒤 Claude Code에서 /draft save 로 다시 올려 주세요.`); return; }
                 if (d.type === '평가문항' && !confirm('평가문항에는 정답이 들어 있습니다. 누구나 볼 수 있게 게시할까요?')) return;
