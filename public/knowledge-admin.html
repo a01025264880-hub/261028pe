@@ -37,6 +37,8 @@
     details.card summary { cursor: pointer; font-weight: 600; }
     details.card .form { margin: 12px 0 0; }
     #f-q { flex: 1; min-width: 180px; }
+    #g-key { flex: 1; min-width: 220px; }
+    .ok { color: #2e7d32; }
 </style>
 </head>
 <body>
@@ -53,6 +55,19 @@
     </div>
 
     <div id="app" style="display:none">
+        <section class="card" id="gemini-box">
+            <h3>Gemini API 설정</h3>
+            <p class="msg">키는 <b>이 브라우저에만</b> 저장됩니다. 사이트 코드나 Firestore에는 저장하지 않습니다. 다른 컴퓨터·브라우저에서는 다시 넣어야 합니다.</p>
+            <p class="msg">조교 모델: <code id="g-model-assistant"></code> · 이미지 모델: <code id="g-model-image"></code></p>
+            <div class="filters">
+                <input id="g-key" type="password" autocomplete="off" spellcheck="false" placeholder="Gemini API 키를 붙여 넣으세요">
+                <button id="g-save" class="primary">저장</button>
+                <button id="g-test">연결 테스트</button>
+                <button id="g-del">키 삭제</button>
+            </div>
+            <p id="g-status" class="msg"></p>
+        </section>
+
         <div class="tabs">
             <button class="tab active" data-tab="input">지식 창고 <span id="n-input"></span></button>
             <button class="tab" data-tab="output">결과물 <span id="n-output"></span></button>
@@ -115,6 +130,54 @@ const app = initializeApp(firebaseConfig);
 const db = getFirestore(app);
 const auth = getAuth(app);
 const $ = (id) => document.getElementById(id);
+
+// ---- Gemini API 설정 ----
+// 키는 이 브라우저의 localStorage 에만 둔다. 사이트 코드·Firestore 에는 절대 넣지 않는다.
+// 키를 화면·콘솔에 출력하지 않고, 주소(URL)가 아니라 요청 머리글(x-goog-api-key)로만 보낸다.
+const GEMINI_MODELS = { assistant: 'gemini-3.5-flash-lite', image: 'gemini-3.1-flash-lite-image' };
+const GEMINI_KEY_STORE = 'gemini_api_key';
+const GEMINI_API = 'https://generativelanguage.googleapis.com/v1beta';
+function getGeminiKey() { try { return localStorage.getItem(GEMINI_KEY_STORE) || ''; } catch { return ''; } }
+function geminiStatus(text, cls = 'msg') { $('g-status').textContent = text; $('g-status').className = cls; }
+function showGeminiSaved() {
+    const k = getGeminiKey();
+    geminiStatus(k ? `키가 이 브라우저에 저장되어 있습니다 (끝 4자리 …${k.slice(-4)}).` : '저장된 키가 없습니다.');
+}
+$('g-model-assistant').textContent = GEMINI_MODELS.assistant;
+$('g-model-image').textContent = GEMINI_MODELS.image;
+showGeminiSaved();
+$('g-save').onclick = () => {
+    const k = $('g-key').value.trim();
+    if (!k) return geminiStatus('키를 입력하세요.', 'err');
+    try { localStorage.setItem(GEMINI_KEY_STORE, k); } catch { return geminiStatus('이 브라우저에 저장하지 못했습니다 (사생활 보호 모드인지 확인하세요).', 'err'); }
+    $('g-key').value = '';
+    showGeminiSaved();
+};
+$('g-del').onclick = () => {
+    if (!getGeminiKey()) return geminiStatus('저장된 키가 없습니다.');
+    if (!confirm('이 브라우저에 저장된 Gemini API 키를 지울까요?')) return;
+    localStorage.removeItem(GEMINI_KEY_STORE);
+    $('g-key').value = '';
+    showGeminiSaved();
+};
+async function checkGeminiModel(key, model) {
+    try {
+        const r = await fetch(`${GEMINI_API}/models/${encodeURIComponent(model)}`, { headers: { 'x-goog-api-key': key } });
+        if (r.ok) return `${model}: 연결됨`;
+        if (r.status === 404) return `${model}: 모델을 찾을 수 없음 (이름 확인 필요)`;
+        if (r.status === 400 || r.status === 401 || r.status === 403) return `${model}: 키가 올바르지 않거나 권한이 없음 (${r.status})`;
+        if (r.status === 429) return `${model}: 사용 한도 초과 (429)`;
+        return `${model}: 실패 (${r.status})`;
+    } catch { return `${model}: 서버에 닿지 못함 (인터넷 연결 확인)`; }
+}
+$('g-test').onclick = async () => {
+    const key = $('g-key').value.trim() || getGeminiKey();
+    if (!key) return geminiStatus('먼저 키를 입력하거나 저장하세요.', 'err');
+    geminiStatus('연결을 확인하는 중입니다…');
+    const results = await Promise.all([checkGeminiModel(key, GEMINI_MODELS.assistant), checkGeminiModel(key, GEMINI_MODELS.image)]);
+    const allOk = results.every((x) => x.endsWith('연결됨'));
+    geminiStatus(`${allOk ? '연결 성공' : '확인 필요'} — ${results.join(' · ')}${$('g-key').value.trim() ? ' (아직 저장하지 않은 키로 시험했습니다)' : ''}`, allOk ? 'ok' : 'err');
+};
 
 // 모든 사용자 데이터는 textContent로만 넣는다 (XSS 방지)
 function el(tag, { text, cls } = {}, children = []) {
